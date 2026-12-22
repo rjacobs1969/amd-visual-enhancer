@@ -8,6 +8,8 @@ version = "0.1.0"
 description = "Image and video enhancer for AMD GPUs on Linux (Vulkan, no ROCm)"
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE", "THIRD-PARTY.md"]
 dependencies = [
     "ncnn>=1.0.20250503",
     "numpy>=2.0",

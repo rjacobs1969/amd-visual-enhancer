@@ -72,4 +72,8 @@ uv pip install --python .venv/bin/python -e '.[test]'
 Tests that need a GPU or the DLL are skipped when it is missing. `tests/nr_reference.py` is the neural rendering network
 in plain NumPy, which the Vulkan version is compared with.
 
-See [THIRD-PARTY.md](THIRD-PARTY.md) for the projects this builds on.
+## License
+
+The code is under the [MIT license](LICENSE). The example pictures are not: see their
+[credit](amd_visual_enhancer/Example/README.md#picture-credit). [THIRD-PARTY.md](THIRD-PARTY.md) lists the projects this
+builds on.
