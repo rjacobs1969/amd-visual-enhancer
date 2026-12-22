@@ -14,7 +14,7 @@ from .models import UPSCALERS
 
 MODELS = (*UPSCALERS, "none")
 CODECS = ("hevc", "av1", "h264", "ffv1")
-DEINTERLACE = ("auto", "single", "off")
+DEINTERLACE = ("auto", "single", "film", "off")
 ENCODERS = ("auto", "gpu", "cpu")
 TARGETS = {"720p": 720, "1080p": 1080, "1440p": 1440, "2160p": 2160, "4k": 2160, "4320p": 4320, "8k": 4320}
 
@@ -43,7 +43,8 @@ class Settings:
     deband: bool = False
     lut: str = ""
     # video
-    deinterlace: str = "auto"  # auto = 50/60 frames per second from interlaced clips, single = 25/30
+    deinterlace: str = "auto"  # auto = 50/60 frames per second from interlaced clips, single = 25/30,
+    # film = rebuild the pictures of recorded cine film
     projector_flicker: float = 0.0  # evens out pulsing brightness of film recorded from a screen
     fps: float = 0.0  # 0 = keep
     multiplier: int = 1
@@ -156,7 +157,7 @@ PRESETS: dict[str, dict] = {
                       grain=0.25, deband=True),
     "old-video": dict(strength=0.9, denoise=0.9, sharpen=0.2, clarity=0.15, deband=True, deflicker=0.6),
     "cine-film": dict(strength=0.9, denoise=0.9, sharpen=0.2, clarity=0.15, deband=True, deflicker=0.6,
-                      projector_flicker=1.0, deinterlace="single"),
+                      projector_flicker=1.0, deinterlace="film"),
     "anime": dict(model="anime", strength=1.0, sharpen=0.1, deband=True),
     "dlss5": dict(neural=1.0, strength=0.8, denoise=0.4),
     "dlss5-only": dict(neural=1.0, model="none", scale=1),

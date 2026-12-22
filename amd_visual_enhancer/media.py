@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import functools
 import json
+import queue
 import re
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import flicker
+from . import film, flicker
 from .errors import EnhancerError
 from .gpu import Gpu, ffmpeg_env, render_node
 from .settings import Settings
@@ -74,7 +75,7 @@ class VideoInfo:
     coded: tuple[int, int] = (0, 0)  # as stored, after rotation
     order: str = ""  # of an interlaced clip: tff or bff, whichever field comes first
     marked: bool = True  # False: the file claims to be progressive
-    deinterlace: str = ""  # bwdif mode, chosen by for_settings()
+    deinterlace: str = ""  # bwdif mode or film, chosen by for_settings()
 
     def for_settings(self, settings: Settings) -> VideoInfo:
         """The clip as it will be processed: an interlaced one can give a full frame for each of its fields."""
@@ -84,7 +85,8 @@ class VideoInfo:
             return self
         if settings.deinterlace == "single":
             return dataclasses.replace(self, deinterlace="send_frame")
-        return dataclasses.replace(self, deinterlace="send_field", fps=self.fps * 2)
+        how = "film" if settings.deinterlace == "film" else "send_field"
+        return dataclasses.replace(self, deinterlace=how, fps=self.fps * 2)
 
 
 def probe(path: Path) -> VideoInfo:
@@ -207,10 +209,15 @@ class Decoder:
                  even: float = 0.0):  # fmt: skip
         self.info = info
         self._first = self._pump = None
-        if even and info.hdr:
-            raise EnhancerError("The projector flicker correction does not support HDR clips.")
+        self.film = info.deinterlace == "film"
+        # With film, one frame is one film picture: (start, middle) of each, in fields; at the end the number of fields.
+        self.times: queue.SimpleQueue = queue.SimpleQueue()
+        if (even or self.film) and info.hdr:
+            raise EnhancerError("The projector flicker correction and the film mode do not support HDR clips.")
         filters = []
-        if info.deinterlace and (even or not info.marked):
+        if self.film:
+            pass
+        elif info.deinterlace and (even or not info.marked):
             filters.append(f"setfield={info.order},bwdif=mode={info.deinterlace}:deint=all")
         elif info.deinterlace:
             filters.append(f"bwdif=mode={info.deinterlace}:deint=interlaced")
@@ -234,9 +241,9 @@ class Decoder:
         raw = ["-f", "rawvideo", "pipe:1"]
         self._errors = tempfile.TemporaryFile()
         source = None
-        if even:
+        if even or self.film:
             # One ffmpeg reads the clip, the correction happens here, and a second one does all the rest.
-            rate = info.fps / 2 if info.deinterlace == "send_field" else info.fps
+            rate = info.fps / 2 if info.deinterlace in ("send_field", "film") else info.fps
             depth = "10le" if info.bits > 8 else ""
             sampling = next((s for s in flicker.SUBSAMPLING if info.pix_fmt.replace("yuvj", "yuv").startswith(s)),
                             "yuv422p")  # fmt: skip
@@ -245,24 +252,34 @@ class Decoder:
             self._first = subprocess.Popen([*base, *clip, "-vf", ",".join(reading), *raw], stdout=subprocess.PIPE,
                                            stderr=self._errors, env=ffmpeg_env(gpu))  # fmt: skip
             clip = ["-f", "rawvideo", "-pix_fmt", f"{sampling}10le", "-s", "{}x{}".format(*info.coded),
-                    "-r", str(rate), "-color_range", "tv", "-i", "pipe:0"]  # fmt: skip
+                    "-r", str(info.fps if self.film else rate), "-color_range", "tv", "-i", "pipe:0"]  # fmt: skip
             source = subprocess.PIPE
             base.remove("-nostdin")
         self._process = subprocess.Popen([*base, *clip, "-vf", ",".join(filters), *raw], stdin=source,
                                          stdout=subprocess.PIPE, stderr=self._errors, env=ffmpeg_env(gpu))  # fmt: skip
-        if even:
+        if even or self.film:
             self._problem = None
             self._pump = threading.Thread(target=self._correct, args=(layout, float(rate), even), daemon=True)
             self._pump.start()
 
     def _correct(self, layout: flicker.Layout, rate: float, strength: float) -> None:
         def frames():
+            nonlocal count
             while len(data := self._first.stdout.read(layout.bytes)) == layout.bytes:
+                count += 1
                 yield data
 
+        count = 0
         try:
-            for frame in flicker.even_out(frames(), layout, self.info.order, rate, strength):
-                self._process.stdin.write(frame)
+            corrected = flicker.even_out(frames(), layout, self.info.order, rate, strength)
+            if self.film:
+                for frame, start, middle in film.pictures(corrected, layout.corrected(), self.info.order):
+                    self.times.put((start, middle))
+                    self._process.stdin.write(frame)
+                self.times.put(2 * count)
+            else:
+                for frame in corrected:
+                    self._process.stdin.write(frame)
         except Exception as error:  # noqa: BLE001 - reported by __iter__
             self._problem = error
         finally:

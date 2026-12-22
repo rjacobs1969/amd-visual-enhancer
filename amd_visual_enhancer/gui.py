@@ -46,7 +46,12 @@ SIZES = [("1x (same size)", 1, ""), ("2x", 2, ""), ("3x", 3, ""), ("4x", 4, ""),
 RATES = [("Keep", 1, 0.0), ("2x", 2, 0.0), ("4x", 4, 0.0), ("60 fps", 1, 60.0), ("120 fps", 1, 120.0)]
 MODELS = [(m.title, m.key) for m in models.UPSCALERS.values()] + [("None (plain resize)", "none")]
 CODECS = [("HEVC", "hevc"), ("AV1", "av1"), ("H.264", "h264"), ("FFV1 (lossless)", "ffv1")]
-FIELDS = [("Smooth, 50/60 fps", "auto"), ("One frame per pair, 25/30 fps", "single"), ("Leave as it is", "off")]
+FIELDS = [
+    ("Smooth, 50/60 fps", "auto"),
+    ("One frame per pair, 25/30 fps", "single"),
+    ("Film pictures, for recorded cine film", "film"),
+    ("Leave as it is", "off"),
+]
 ENCODERS = [("Automatic", "auto"), ("GPU", "gpu"), ("CPU (slower, smaller files)", "cpu")]
 LOOK = [("sharpen", "Sharpness", 0), ("clarity", "Clarity", -1), ("contrast", "Contrast", -1),
         ("vibrance", "Vibrance", -1), ("warmth", "Warmth", -1), ("grain", "Film grain", 0)]  # fmt: skip

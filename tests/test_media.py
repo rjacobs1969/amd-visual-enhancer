@@ -159,11 +159,14 @@ def textured(path, fields, order, *codec):
     return path
 
 
-def scene(seed, light, count, speed=3):
+DV_LIKE = ("-c:v", "libx264", "-crf", "12")
+
+
+def scene(seed, light, count, speed=3, pulse=0.15):
     """A soft random picture that slides along, seen in pulsing light. Gives one picture per field."""
     small = np.random.default_rng(seed).uniform(0.25, 0.75, (12, 40))
     big = np.asarray(Image.fromarray((small * 255).astype(np.uint8)).resize((1600, 576), Image.Resampling.BICUBIC))
-    pulse = 1 + 0.15 * np.sin(2 * np.pi * 6.7 / 50 * np.arange(count))
+    pulse = 1 + pulse * np.sin(2 * np.pi * 6.7 / 50 * np.arange(count))
     return [
         (big[:, speed * n : speed * n + 720] * light * pulse[n]).clip(0, 255).astype(np.uint8) for n in range(count)
     ]
@@ -214,6 +217,74 @@ def test_projector_flicker_leaves_a_steady_clip_alone(enhancer, tmp_path):
         enhancer.video(clip, output, PLAIN.with_changes({"projector_flicker": amount}))
         made.append(frames(output, 768, 576))
     assert made[0].shape == made[1].shape and np.abs(made[0] - made[1]).mean() < 0.004
+
+
+FILM = np.cumsum(
+    [0, *np.linspace(50 / 14, 50 / 19, 60)]
+)  # when each film picture starts, in fields: 14 to 19 per second
+
+
+def filmed(path, order, pulse=0.0):
+    """Cine film, 6 pixels of movement per picture, recorded with 50 fields per second by a projector that speeds up."""
+    shown = scene(3, 0.9, len(FILM), speed=6, pulse=0)
+    # Fine lines, which only a complete frame can show.
+    for n, shot in enumerate(shown):
+        shown[n] = np.where(np.arange(576)[:, None] % 48 < 2, 235, shot).astype(np.uint8)
+    count = int(FILM[-1]) // 2 * 2
+    which = np.searchsorted(FILM, np.arange(count) + 0.5) - 1
+    light = 1 + pulse * np.sin(2 * np.pi * 6.7 / 50 * np.arange(count))
+    fields = [(shown[k] * light[n]).clip(0, 255).astype(np.uint8) for n, k in enumerate(which)]
+    return textured(path, fields, order, "-c:v", "libx264", "-crf", "8"), shown, which
+
+
+@pytest.mark.parametrize("order, pulse", [("tff", 0.12), ("bff", 0.0)])
+def test_film_pictures_are_rebuilt(enhancer, tmp_path, order, pulse):
+    clip, shown, which = filmed(tmp_path / "a.mp4", order, pulse)
+    errors = {}
+    for how in ("film", "auto"):
+        output = tmp_path / f"{how}.mkv"
+        settings = PLAIN.with_changes({"deinterlace": how, "projector_flicker": float(pulse > 0)})
+        assert enhancer.video(clip, output, settings).frames == len(which)
+        made = frames(output, 720, 576).mean(1)
+        right = np.stack([shown[k] for k in which]) / 255
+        made *= (right.mean((1, 2)) / made.mean((1, 2)))[:, None, None]  # this is about detail, not brightness
+        errors[how] = np.abs(made - right)[8:-8, 20:-20, 20:-20].mean((1, 2))
+        if how == "film":
+            # Every frame shows the picture of its own moment, give or take one field at the changes.
+            small = np.stack(shown)[:, 5::9, 5::9] / 255
+            near = np.abs(made[:, None, 5::9, 5::9] - small[None]).mean((2, 3)).argmin(1)
+            assert np.mean(near == which) > 0.9 and np.abs(near - which).max() <= 1
+            assert len(set(near)) >= len(set(which)) - 2
+    assert np.median(errors["film"]) < 0.8 * np.median(errors["auto"])
+
+
+def test_film_motion_becomes_even(enhancer, tmp_path):
+    clip, shown, which = filmed(tmp_path / "a.mp4", "tff")
+    uneven = {}
+    for fps in (0, 50):
+        output = tmp_path / f"{fps}.mkv"
+        assert enhancer.video(clip, output, PLAIN.with_changes({"deinterlace": "film", "fps": fps})).frames == len(
+            which
+        )
+        rows = frames(output, 720, 576).mean(1)[:, 100:476].mean(1)
+        rows -= rows.mean(1, keepdims=True)
+        # Where the first frame is found again in each later one: the distance the picture has moved.
+        moved = []
+        for a, b in zip(rows[10:-10], rows[11:-9]):
+            errors = [np.abs(a[s : 640 + s] - b[:640]).mean() for s in range(12)]
+            moved.append(int(np.argmin(errors)))
+        uneven[fps] = np.std(moved)
+    assert uneven[50] < 0.4 * uneven[0]
+
+
+def test_film_mode_with_ordinary_clips(enhancer, tmp_path):
+    video = interlaced(tmp_path / "video.dv", *PAL, *DV)  # every field is another moment
+    assert enhancer.video(video, tmp_path / "video.mkv", PLAIN.with_changes({"deinterlace": "film"})).frames == 50
+    still = textured(tmp_path / "still.mp4", scene(1, 0.9, 1) * 60, "tff", *DV_LIKE)
+    info = media.probe(still)
+    settings = PLAIN.with_changes({"deinterlace": "film"})
+    assert not info.for_settings(settings).deinterlace  # progressive: nothing to rebuild
+    assert enhancer.video(still, tmp_path / "still.mkv", settings).frames == 30
 
 
 def test_deinterlacing_can_be_halved_or_turned_off(enhancer, tmp_path):
