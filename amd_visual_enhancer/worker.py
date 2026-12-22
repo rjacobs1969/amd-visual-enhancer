@@ -93,7 +93,7 @@ def _run(enhancer: pipeline.Enhancer, job: dict, report) -> dict:
         if pipeline.is_image(source):
             frame = pipeline.load_image(source)[0]
         else:
-            frame = media.extract_frame(source, job.get("seconds", 0.0), enhancer.gpu)
+            frame = media.extract_frame(source, job.get("seconds", 0.0), settings, enhancer.gpu)
         result = enhancer.frame(frame, settings, report)
         for pixels, name in ((frame, "before"), (result, "after")):
             pipeline.save_image(pixels, None, {}, Path(job[name]), 100)

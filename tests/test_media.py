@@ -1,6 +1,7 @@
 import json
 import subprocess
 import threading
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -99,6 +100,58 @@ def test_a_shader_failure_is_an_error(gpu, picture, monkeypatch):
     monkeypatch.setattr(media, "build", lambda settings: "//!HOOK MAIN\n//!BIND HOOKED\nvec4 hook() { nonsense }\n")
     with pytest.raises(EnhancerError, match="GPU filters failed|filter failed"):
         media.finish_image(picture, Settings(sharpen=0.5), (240, 180), gpu)
+
+
+BOX_X, BOX_STEP = 20, 4  # where the box of the interlaced clips starts, and pixels it moves per field
+
+
+def interlaced(path, size, rate, aspect, order, pix_fmt, *codec):
+    """A white box that moves with every field, with a tone. Made from full frames, so the truth is known."""
+    ffmpeg("-f", "lavfi", "-i", f"color=0x305070:s={size}:r={rate}:d=1,format=yuv444p",
+           "-f", "lavfi", "-i", f"color=white:s=60x200:r={rate}:d=1", "-f", "lavfi", "-i", "sine=1000:r=48000:d=1",
+           "-filter_complex", f"[0][1]overlay=x={BOX_X}+{BOX_STEP}*n:y=150,"
+           f"tinterlace=interleave_{'bottom' if order == 'bff' else 'top'},setfield={order},setsar={aspect},"
+           f"format={pix_fmt}[v]", "-map", "[v]", "-map", "2:a", "-ac", "2", *codec, path)  # fmt: skip
+    return path
+
+
+PAL, NTSC = ("720x576", "50", "16/15", "bff", "yuv420p"), ("720x480", "60000/1001", "8/9", "bff", "yuv411p")
+DV = ("-c:v", "dvvideo", "-c:a", "pcm_s16le")
+DVD = ("-c:v", "mpeg2video", "-q:v", "2", "-flags", "+ilme+ildct", "-f", "vob")
+
+
+@pytest.mark.parametrize("name, source, codec, width, rate", [
+    ("pal.dv", PAL, DV, 768, "50/1"), ("pal.avi", PAL, DV, 768, "50/1"), ("ntsc.dv", NTSC, DV, 640, "60000/1001"),
+    ("ac3.VOB", (*PAL[:3], "tff", "yuv420p"), (*DVD, "-c:a", "ac3"), 768, "50/1"),
+    ("pcm.vob", (*PAL[:3], "tff", "yuv420p"), (*DVD, "-c:a", "pcm_dvd"), 768, "50/1"),
+])  # fmt: skip
+def test_interlaced_tape_and_disc(enhancer, tmp_path, name, source, codec, width, rate):
+    clip, output = interlaced(tmp_path / name, *source, *codec), tmp_path / "out.mkv"
+    height = int(source[0].split("x")[1])
+    result = enhancer.video(clip, output, PLAIN)
+    video, audio = probe(output)["streams"]
+    # Matroska rounds its frame duration, so 60000/1001 comes back slightly different.
+    assert float(Fraction(video["r_frame_rate"])) == pytest.approx(float(Fraction(rate)), abs=1e-3)
+    assert result.size == (width, height) and audio["codec_type"] == "audio"
+    assert abs(float(probe(output)["format"]["duration"]) - 1) < 0.06
+    # The box moves on by the same step in every frame. With the wrong field order it would jump back and forth.
+    rows = frames(output, width, height)[:, :, 200:300].mean((1, 2))
+    left = np.array([np.argmax(row > 0.6) for row in rows])[2:-3] * 720 / width
+    assert np.all(np.abs(np.diff(left) - BOX_STEP) <= 2), left
+    assert abs(np.diff(left).mean() - BOX_STEP) < 0.15
+    # No combing: neighbouring lines inside the box's edge agree.
+    middle = frames(output, width, height)[10, 1, 200:300]
+    assert np.abs(np.diff(middle, axis=0)).max() < 0.2
+
+
+def test_deinterlacing_can_be_halved_or_turned_off(enhancer, tmp_path):
+    clip = interlaced(tmp_path / "a.dv", *PAL, *DV)
+    made = {}
+    for how in ("single", "off"):
+        output = tmp_path / f"{how}.mkv"
+        assert enhancer.video(clip, output, PLAIN.with_changes({"deinterlace": how})).frames == 25
+        made[how] = np.abs(np.diff(frames(output, 768, 576)[10, 1, 200:300], axis=0)).max()
+    assert made["single"] < 0.2 < made["off"]
 
 
 @pytest.mark.parametrize("name, values", [

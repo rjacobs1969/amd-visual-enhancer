@@ -249,7 +249,7 @@ class Enhancer:
         started = time.monotonic()
         allowed = {".mkv"} if settings.codec == "ffv1" else media.VIDEO_OUTPUTS
         _check_paths(source, output, allowed, settings)
-        info = media.probe(source)
+        info = media.probe(source).for_settings(settings)
         out_fps = info.fps * settings.multiplier
         if settings.fps:
             out_fps = _nice_rate(settings.fps)

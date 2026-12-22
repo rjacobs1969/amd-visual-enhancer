@@ -46,6 +46,7 @@ SIZES = [("1x (same size)", 1, ""), ("2x", 2, ""), ("3x", 3, ""), ("4x", 4, ""),
 RATES = [("Keep", 1, 0.0), ("2x", 2, 0.0), ("4x", 4, 0.0), ("60 fps", 1, 60.0), ("120 fps", 1, 120.0)]
 MODELS = [(m.title, m.key) for m in models.UPSCALERS.values()] + [("None (plain resize)", "none")]
 CODECS = [("HEVC", "hevc"), ("AV1", "av1"), ("H.264", "h264"), ("FFV1 (lossless)", "ffv1")]
+FIELDS = [("Smooth, 50/60 fps", "auto"), ("One frame per pair, 25/30 fps", "single"), ("Leave as it is", "off")]
 ENCODERS = [("Automatic", "auto"), ("GPU", "gpu"), ("CPU (slower, smaller files)", "cpu")]
 LOOK = [("sharpen", "Sharpness", 0), ("clarity", "Clarity", -1), ("contrast", "Contrast", -1),
         ("vibrance", "Vibrance", -1), ("warmth", "Warmth", -1), ("grain", "Film grain", 0)]  # fmt: skip
@@ -200,6 +201,7 @@ class SettingsPanel(QWidget):
 
         self.model, self.size, self.rate = self._combo(MODELS), self._combo(SIZES), self._combo(RATES)
         self.codec, self.encoder, self.style = self._combo(CODECS), self._combo(ENCODERS), self._combo(range(3))
+        self.fields = self._combo(FIELDS)
         self.quality = QSlider(Qt.Orientation.Horizontal)
         self.quality.setRange(0, 51)
         self.quality.setInvertedAppearance(True)
@@ -237,6 +239,7 @@ class SettingsPanel(QWidget):
         look.addRow("LUT", lut_row)
         look.addRow("", self.deband)
         video = self._group(layout, "Video")
+        video.addRow("Interlaced", self.fields)
         video.addRow("Frame rate", self.rate)
         video.addRow("Calm flicker", self._amount("deflicker"))
         video.addRow("Codec", self.codec)
@@ -295,7 +298,7 @@ class SettingsPanel(QWidget):
         if self.auto_denoise.isChecked():
             values["denoise"] = -1.0
         values |= dict(
-            model=self.model.currentData(), scale=scale, target=target, multiplier=multiplier, fps=fps,
+            deinterlace=self.fields.currentData(), model=self.model.currentData(), scale=scale, target=target, multiplier=multiplier, fps=fps,
             neural_style=self.style.currentData(), neural_color=0.0 if self.keep_colors.isChecked() else 1.0,
             codec=self.codec.currentData(), encoder=self.encoder.currentData(), quality=self.quality.value(),
             ten_bit=self.ten_bit.isChecked(), deband=self.deband.isChecked(), lut=self._lut,
@@ -324,7 +327,7 @@ class SettingsPanel(QWidget):
         self._choose(self.size, size)
         self._choose(self.rate, (s.multiplier, s.fps))
         for combo, value in ((self.model, s.model), (self.codec, s.codec), (self.encoder, s.encoder),
-                             (self.style, s.neural_style)):  # fmt: skip
+                             (self.style, s.neural_style), (self.fields, s.deinterlace)):  # fmt: skip
             self._choose(combo, value)
         for name, amount in self.amounts.items():
             amount.set(0.5 if name == "denoise" and s.denoise < 0 else getattr(s, name))
@@ -368,7 +371,7 @@ class SettingsPanel(QWidget):
             values = load_preset(name)
             kept = self.settings()
             # Built-in presets are about the look; size, rate and codec stay as they are.
-            keep = ("scale", "target", "fps", "multiplier", "codec", "encoder", "quality", "ten_bit")
+            keep = ("deinterlace", "scale", "target", "fps", "multiplier", "codec", "encoder", "quality", "ten_bit")
             self.show_settings(Settings.from_dict({k: getattr(kept, k) for k in keep} | values))
         except EnhancerError as error:
             QMessageBox.warning(self, "Preset", str(error))
@@ -718,7 +721,8 @@ class Window(QMainWindow):
     # -- window -----------------------------------------------------------------------------
 
     def _pick(self) -> None:
-        types = " ".join(f"*{t}" for t in sorted(media.IMAGE_TYPES | media.VIDEO_TYPES))
+        # Upper case too: DVDs and cameras write .VOB and .JPG.
+        types = " ".join(f"*{t} *{t.upper()}" for t in sorted(media.IMAGE_TYPES | media.VIDEO_TYPES))
         paths, _ = QFileDialog.getOpenFileNames(self, "Add images or videos", "", f"Images and videos ({types})")
         self.add([Path(p) for p in paths])
 
