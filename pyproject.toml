@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "amd-visual-enhancer"
+version = "0.1.0"
+description = "Image and video enhancer for AMD GPUs on Linux (Vulkan, no ROCm)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "ncnn>=1.0.20250503",
+    "numpy>=2.0",
+    "pillow>=11.3",
+    "PySide6-Essentials>=6.8",
+    "vulkan>=1.3.275.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+ave = "amd_visual_enhancer.cli:main"
+
+[tool.setuptools]
+packages = ["amd_visual_enhancer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+lint.select = ["E", "F", "W", "I", "B"]
+lint.ignore = ["B905", "E501", "E731"]  # the formatter takes care of line length

@@ -1,0 +1,199 @@
+import json
+import subprocess
+import threading
+
+import numpy as np
+import pytest
+from conftest import ffmpeg, frames, psnr
+from PIL import Image
+
+from amd_visual_enhancer import media, nr_weights
+from amd_visual_enhancer.errors import EnhancerError
+from amd_visual_enhancer.pipeline import Cancelled, Enhancer, default_output, load_image, save_image
+from amd_visual_enhancer.settings import PRESETS, Settings
+
+PLAIN = Settings(model="none", scale=1, codec="ffv1")
+BT709 = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+TO_709 = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+
+
+@pytest.fixture(scope="module")
+def enhancer(gpu):
+    return Enhancer(gpu)
+
+
+def probe(path, *what):
+    command = ["ffprobe", "-v", "error", "-of", "json", "-show_streams", "-show_format", *what, path]
+    return json.loads(subprocess.run(command, check=True, capture_output=True).stdout)
+
+
+@pytest.fixture(scope="module")
+def clip(tmp_path_factory):
+    """Two seconds, 25 fps. At 1.0 s the picture turns white and a tone starts."""
+    path = tmp_path_factory.mktemp("clip") / "clip.mkv"
+    ffmpeg("-f", "lavfi", "-i", "color=0x204060:s=192x128:r=25:d=2", "-f", "lavfi", "-i", "sine=1000:r=48000:d=2",
+           "-filter_complex", f"[0]drawbox=c=white:t=fill:enable='gte(t,1)',{TO_709}[v];[1]volume='gte(t,1)':eval=frame[a]",
+           "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "8", *BT709, "-c:a", "flac", path)  # fmt: skip
+    return path
+
+
+def flash_and_beep(path, width, height):
+    """When the picture turns white and when the tone starts, in seconds on the file's own clock."""
+    found = probe(path, "-select_streams", "v", "-show_entries", "frame=pts_time")["frames"]
+    times = [float(f["pts_time"]) for f in found]
+    bright = frames(path, width, height).mean((1, 2, 3)) > 0.8
+    flash = times[int(np.argmax(bright))]
+    audio = next(s for s in probe(path)["streams"] if s["codec_type"] == "audio")
+    sound = np.frombuffer(ffmpeg("-i", path, "-map", "0:a", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"), "<f4")
+    return flash, float(audio["start_time"]) + int(np.argmax(np.abs(sound) > 0.02)) / 48000
+
+
+def test_colours_do_not_change(enhancer, tmp_path):
+    source, output = tmp_path / "bars.mkv", tmp_path / "out.mkv"
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=s=256x144:r=10:d=1", "-vf", TO_709, "-c:v", "libx264", "-crf", "4", *BT709,
+           source)  # fmt: skip
+    enhancer.video(source, output, PLAIN)
+    before, after = frames(source, 256, 144), frames(output, 256, 144)
+    assert len(before) == len(after) == 10
+    assert np.abs((after - before).mean((0, 2, 3))).max() < 0.5 / 255
+    assert psnr(before, after) > 40
+
+
+def test_look_filters_are_neutral_at_zero_and_work_otherwise(gpu, picture):
+    size = (picture.shape[2], picture.shape[1])
+    neutral = media.finish_image(picture, Settings(model="none", scale=1), size, gpu)
+    assert psnr(neutral, picture) > 45
+    look = lambda **values: media.finish_image(picture, Settings(model="none", scale=1, **values), size, gpu)
+    detail = lambda x: np.abs(np.diff(x, axis=2)).mean()
+    assert detail(look(sharpen=1.0)) > 1.05 * detail(picture)
+    assert detail(look(grain=1.0)) > 1.05 * detail(picture)
+    assert look(contrast=1.0).std() > picture.std()
+    warm = look(warmth=1.0) - picture
+    assert warm[0].mean() > warm[2].mean()
+    grey = lambda x: np.abs(x - x.mean(0)).mean()
+    assert grey(look(vibrance=1.0)) > grey(picture) > grey(look(vibrance=-1.0))
+
+
+def test_debanding_smooths_steps_and_nothing_else(gpu, picture):
+    ramp = np.linspace(60, 76, 512)
+    steps = np.broadcast_to(np.floor(ramp) / 255, (3, 96, 512)).astype(np.float32)
+    result = media.finish_image(steps, Settings(model="none", scale=1, deband=True), (512, 96), gpu)
+    # Pixels are sampled at random, so look at whole columns: closer to the smooth ramp than the steps were.
+    error = lambda x: (x.mean((0, 1)) * 255 - ramp)[32:-32].std()
+    assert psnr(result, steps) > 45 and error(result) < 0.7 * error(steps)
+
+
+@pytest.mark.parametrize("name", PRESETS)
+def test_every_preset_keeps_the_picture(enhancer, clip, picture, tmp_path, name):
+    """A preset changes the look, but the result is still clearly the same picture, for images and video."""
+    settings = Settings.from_dict(PRESETS[name] | {"scale": 1, "codec": "ffv1"})
+    if settings.neural and nr_weights.find_dll() is None:
+        pytest.skip("no DLL")
+    assert psnr(enhancer.frame(picture, settings), picture) > 20
+    output = tmp_path / "out.mkv"
+    enhancer.video(clip, output, settings, length=0.2)
+    assert psnr(frames(output, 192, 128)[0], frames(clip, 192, 128)[0]) > 20
+
+
+def test_a_shader_failure_is_an_error(gpu, picture, monkeypatch):
+    monkeypatch.setattr(media, "build", lambda settings: "//!HOOK MAIN\n//!BIND HOOKED\nvec4 hook() { nonsense }\n")
+    with pytest.raises(EnhancerError, match="GPU filters failed|filter failed"):
+        media.finish_image(picture, Settings(sharpen=0.5), (240, 180), gpu)
+
+
+@pytest.mark.parametrize("name, values", [
+    ("same.mkv", {}), ("double.mkv", {"multiplier": 2}),
+    ("sixty.mp4", {"fps": 59.94, "codec": "h264", "encoder": "cpu"}),
+])  # fmt: skip
+def test_sound_stays_in_sync(enhancer, clip, tmp_path, name, values):
+    output = tmp_path / name
+    settings = PLAIN.with_changes(values)
+    result = enhancer.video(clip, output, settings)
+    flash, beep = flash_and_beep(output, 192, 128)
+    assert abs(flash - 1) < 0.021 and abs(beep - 1) < 0.03
+    assert result.frames == {"same.mkv": 50, "double.mkv": 100, "sixty.mp4": 120}[name]
+
+
+def test_sound_with_an_offset_and_a_cut_out_part(enhancer, clip, tmp_path):
+    late, output, part = tmp_path / "late.mkv", tmp_path / "out.mkv", tmp_path / "part.mkv"
+    ffmpeg("-i", clip, "-itsoffset", "0.5", "-i", clip, "-map", "0:v", "-map", "1:a", "-c", "copy", late)
+    enhancer.video(late, output, PLAIN)
+    flash, beep = flash_and_beep(output, 192, 128)
+    assert abs(beep - flash - 0.5) < 0.03
+    enhancer.video(clip, part, PLAIN, start=0.6, length=0.8)
+    flash, beep = flash_and_beep(part, 192, 128)
+    assert abs(beep - flash) < 0.05 and abs(flash - 0.4) < 0.05
+    assert abs(float(probe(part)["format"]["duration"]) - 0.8) < 0.1
+
+
+def test_hdr_becomes_sdr(enhancer, tmp_path):
+    source, output = tmp_path / "hdr.mkv", tmp_path / "sdr.mkv"
+    ffmpeg("-f", "lavfi", "-i", "gradients=s=192x128:r=10:d=0.5:c0=black:c1=white:x0=0:y0=0:x1=191:y1=0"
+           ":speed=0.00001",
+           "-vf", "format=yuv420p10le", "-c:v", "libx265", "-x265-params",
+           "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:max-cll=1000,400", source)  # fmt: skip
+    result = enhancer.video(source, output, PLAIN)
+    stream = probe(output)["streams"][0]
+    assert stream["color_transfer"] == "bt709" and any("HDR" in w for w in result.warnings)
+    picture = frames(output, 192, 128)
+    assert np.isfinite(picture).all() and picture.max() > 0.7 and picture.min() < 0.1
+
+
+def test_cancel_and_errors_leave_nothing_behind(enhancer, clip, tmp_path):
+    output = tmp_path / "out" / "x.mkv"
+
+    def cancel(done, _total, _unit):
+        if done == 5:
+            enhancer.cancel.set()
+
+    try:
+        with pytest.raises(Cancelled):
+            enhancer.video(clip, output, PLAIN, cancel)
+    finally:
+        enhancer.cancel.clear()
+    broken = tmp_path / "broken.mp4"
+    broken.write_bytes(b"nonsense" * 100)
+    for source, target, message in ((broken, output, "Cannot read"), (tmp_path / "none.mp4", output, "does not exist"),
+                                    (clip, clip, "overwrite"), (clip, tmp_path / "x.avi", "Cannot write")):  # fmt: skip
+        with pytest.raises(EnhancerError, match=message):
+            enhancer.video(source, target, PLAIN)
+    assert list(output.parent.iterdir()) == []
+    assert threading.active_count() < 10
+
+
+@pytest.mark.parametrize("suffix", [".png", ".jpg", ".webp", ".avif", ".tif", ".bmp"])
+def test_image_formats(picture, tmp_path, suffix):
+    path = tmp_path / f"x{suffix}"
+    save_image(picture, None, {}, path, 95)
+    assert psnr(load_image(path)[0], picture) > 30
+
+
+def test_image_keeps_transparency_and_rotation(enhancer, tmp_path):
+    source = tmp_path / "in.png"
+    pixels = np.zeros((40, 64, 4), np.uint8)
+    pixels[..., 0], pixels[:, 32:, 3] = 200, 255
+    exif = Image.Exif()
+    exif[0x0112] = 6  # turned by 90 degrees
+    Image.fromarray(pixels).save(source, exif=exif)
+    output = default_output(source, Settings())
+    result = enhancer.image(source, output, Settings(model="general", scale=2))
+    with Image.open(output) as image:
+        assert result.size == image.size == (80, 128) and image.mode == "RGBA"
+        assert image.getexif().get(0x0112, 1) == 1
+        alpha = np.asarray(image.getchannel("A"))
+    assert alpha[:50].max() == 0 and alpha[80:].min() == 255
+    assert default_output(source, Settings()).name == "in_enhanced_2.png"
+
+
+def test_neural_rendering_in_a_clip(enhancer, dll, clip, tmp_path):
+    output = tmp_path / "out.mkv"
+    result = enhancer.video(clip, output, PLAIN.with_changes({"neural": 1.0}), length=0.2)
+    assert result.frames == 5 and psnr(frames(output, 192, 128)[0], frames(clip, 192, 128)[0]) < 45
+
+
+def test_every_encoder_on_offer_works(enhancer, clip, tmp_path):
+    for codec in ("hevc", "av1", "h264"):
+        output = tmp_path / f"{codec}.mp4"
+        result = enhancer.video(clip, output, Settings(model="none", scale=1, codec=codec), length=0.4)
+        assert probe(output)["streams"][0]["codec_name"] == codec
+        assert psnr(frames(output, 192, 128)[0], frames(clip, 192, 128)[0]) > 30, result.encoder

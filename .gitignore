@@ -1,0 +1,16 @@
+# NVIDIA's DLL and anything derived from it: personal use only, never publish
+*.dll
+*.DLL
+nvngx*
+/nvidia/
+*.weights
+
+# downloaded models and local environment
+/models/
+/.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+*.pth
+.ruff_cache/
+/build/
