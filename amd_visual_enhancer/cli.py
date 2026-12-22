@@ -47,6 +47,7 @@ HELP = {
     "multiplier": "multiply the frame rate 1-8 times",
     "scene_cut": "0-1, lower finds more cuts; 0 turns it off",
     "deflicker": "0-1, calms shimmer between frames",
+    "projector_flicker": "0-1, evens out pulsing brightness of cine film recorded from a screen",
     "codec": "video codec",
     "encoder": "gpu, cpu, or auto",
     "quality": "0-51 for video, lower is better",

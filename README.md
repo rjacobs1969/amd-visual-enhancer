@@ -27,7 +27,7 @@ ave enhance --help                             # every setting
 ave benchmark                                  # speed of each step on this GPU
 ```
 
-Presets: `natural`, `detail`, `neural-look`, `cinematic`, `old-video`, `anime`, `dlss5` (upscaling plus neural
+Presets: `natural`, `detail`, `neural-look`, `cinematic`, `old-video`, `cine-film`, `anime`, `dlss5` (upscaling plus neural
 rendering), `dlss5-only` and `resize-only`. Save your own with `--save-preset NAME` or in the app.
 
 Interlaced video (MiniDV, DVD, broadcasts) becomes smooth 50 or 60 fps video. Use `--deinterlace single` for 25 or 30
@@ -35,9 +35,14 @@ fps, which suits cine film that was filmed from a screen and takes half the time
 
 ```sh
 ave enhance tape.dv -p old-video --target 1080p
+ave enhance film.dv -p cine-film --target 1080p     # 8 mm film recorded from a projection screen
 ```
 
-The order of work is: deinterlacing, noise filter, upscaling, neural rendering, frame interpolation, look, encoding. Sound, subtitles
+`cine-film` also evens out the pulsing light of the projector (`--projector-flicker`), without mixing the brightness of
+two scenes. Tapes that were re-encoded are often marked as progressive although they are interlaced; that is recognised
+from the picture.
+
+The order of work is: projector flicker, deinterlacing, noise filter, upscaling, neural rendering, frame interpolation, look, encoding. Sound, subtitles
 and chapters are copied; sound is converted only when the output format cannot hold it. HDR input becomes SDR.
 
 ## Examples

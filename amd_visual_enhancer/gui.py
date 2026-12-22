@@ -242,6 +242,7 @@ class SettingsPanel(QWidget):
         video.addRow("Interlaced", self.fields)
         video.addRow("Frame rate", self.rate)
         video.addRow("Calm flicker", self._amount("deflicker"))
+        video.addRow("Projector flicker", self._amount("projector_flicker"))
         video.addRow("Codec", self.codec)
         video.addRow("Encoder", self.encoder)
         video.addRow("Quality", self.quality)

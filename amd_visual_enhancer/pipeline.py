@@ -274,7 +274,7 @@ class Enhancer:
             writer = media.Writer(
                 info, partial, (info.width * scale, info.height * scale), out_fps, settings, self.gpu, start, length
             )
-            decoder = media.Decoder(info, self.gpu, settings.filter_denoise, start, length)
+            decoder = media.Decoder(info, self.gpu, settings.filter_denoise, start, length, settings.projector_flicker)
             reader, sink = _Reader(decoder), _Sink(writer.write)
             stream = enlarged(reader)
             if blend:

@@ -144,6 +144,78 @@ def test_interlaced_tape_and_disc(enhancer, tmp_path, name, source, codec, width
     assert np.abs(np.diff(middle, axis=0)).max() < 0.2
 
 
+def textured(path, fields, order, *codec):
+    """Stores the given 576-line grey pictures as the fields of an interlaced clip."""
+    lines = (0, 1) if order == "tff" else (1, 0)
+    raw = b""
+    for a, b in zip(fields[::2], fields[1::2]):
+        frame = np.empty((576, 720), np.uint8)
+        frame[lines[0] :: 2], frame[lines[1] :: 2] = a[lines[0] :: 2], b[lines[1] :: 2]
+        raw += frame.tobytes()
+    command = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "720x576", "-r", "25"]
+    subprocess.run(
+        [*command, "-i", "-", "-vf", "scale=out_range=tv,format=yuv420p", *codec, path], input=raw, check=True
+    )
+    return path
+
+
+def scene(seed, light, count, speed=3):
+    """A soft random picture that slides along, seen in pulsing light. Gives one picture per field."""
+    small = np.random.default_rng(seed).uniform(0.25, 0.75, (12, 40))
+    big = np.asarray(Image.fromarray((small * 255).astype(np.uint8)).resize((1600, 576), Image.Resampling.BICUBIC))
+    pulse = 1 + 0.15 * np.sin(2 * np.pi * 6.7 / 50 * np.arange(count))
+    return [
+        (big[:, speed * n : speed * n + 720] * light * pulse[n]).clip(0, 255).astype(np.uint8) for n in range(count)
+    ]
+
+
+@pytest.mark.parametrize("order", ["tff", "bff"])
+def test_wrongly_marked_interlacing_is_recognised(tmp_path, order):
+    codec = ("-c:v", "libx264", "-crf", "12")
+    clip = textured(tmp_path / "a.mp4", scene(1, 0.9, 200), order, *codec)
+    info = media.probe(clip)
+    assert not info.interlaced
+    found = info.for_settings(PLAIN)
+    assert (found.interlaced, found.order, found.deinterlace, found.fps) == (True, order, "send_field", 50)
+    assert not info.for_settings(PLAIN.with_changes({"deinterlace": "off"})).deinterlace
+    twice = [picture for picture in scene(1, 0.9, 100) for _ in range(2)]
+    assert not media.probe(textured(tmp_path / "b.mp4", twice, order, *codec)).for_settings(PLAIN).interlaced
+
+
+def test_field_order_from_uncertain_counts():
+    assert media.field_order(157, 43, 0) == "tff"  # measured on a real tape: film pictures blend in some fields
+    assert media.field_order(10, 300, 20) == "bff"
+    assert media.field_order(40, 5, 155) == media.field_order(9, 0, 0) == media.field_order(0, 0, 0) == ""
+
+
+@pytest.mark.parametrize("how, rate", [("single", 1), ("auto", 2)])
+def test_projector_flicker(enhancer, tmp_path, how, rate):
+    clip = textured(tmp_path / "a.mp4", scene(1, 1.0, 100) + scene(2, 0.5, 100), "tff", "-c:v", "libx264", "-crf", "12")
+    light = {}
+    for amount in (0, 1):
+        output = tmp_path / f"{amount}.mkv"
+        settings = PLAIN.with_changes({"deinterlace": how, "projector_flicker": amount})
+        assert enhancer.video(clip, output, settings).frames == 100 * rate
+        light[amount] = frames(output, 720, 576).mean((1, 2, 3))
+    cut = 50 * rate
+    for part in (slice(2, cut - 2), slice(cut + 2, -2)):
+        before, after = (np.abs(np.diff(np.log(light[n][part]))).mean() for n in (0, 1))
+        assert after < before / 5
+    # The scene change stays a single step: the frames beside it have the light of their own scene.
+    assert light[1][cut - 2] == pytest.approx(light[1][5 : cut - 5].mean(), rel=0.06)
+    assert light[1][cut + 1] == pytest.approx(light[1][cut + 5 : -5].mean(), rel=0.06)
+
+
+def test_projector_flicker_leaves_a_steady_clip_alone(enhancer, tmp_path):
+    clip = interlaced(tmp_path / "a.dv", *PAL, *DV)
+    made = []
+    for amount in (0, 1):
+        output = tmp_path / f"{amount}.mkv"
+        enhancer.video(clip, output, PLAIN.with_changes({"projector_flicker": amount}))
+        made.append(frames(output, 768, 576))
+    assert made[0].shape == made[1].shape and np.abs(made[0] - made[1]).mean() < 0.004
+
+
 def test_deinterlacing_can_be_halved_or_turned_off(enhancer, tmp_path):
     clip = interlaced(tmp_path / "a.dv", *PAL, *DV)
     made = {}
