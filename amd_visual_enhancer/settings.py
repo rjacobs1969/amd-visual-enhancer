@@ -14,6 +14,7 @@ from .models import UPSCALERS
 
 MODELS = (*UPSCALERS, "none")
 CODECS = ("hevc", "av1", "h264", "ffv1")
+DEINTERLACE = ("auto", "single", "off")
 ENCODERS = ("auto", "gpu", "cpu")
 TARGETS = {"720p": 720, "1080p": 1080, "1440p": 1440, "2160p": 2160, "4k": 2160, "4320p": 4320, "8k": 4320}
 
@@ -42,6 +43,7 @@ class Settings:
     deband: bool = False
     lut: str = ""
     # video
+    deinterlace: str = "auto"  # auto = 50/60 frames per second from interlaced clips, single = 25/30
     fps: float = 0.0  # 0 = keep
     multiplier: int = 1
     scene_cut: float = 0.10
@@ -64,6 +66,7 @@ class Settings:
         self._one_of("model", MODELS)
         self._one_of("codec", CODECS)
         self._one_of("encoder", ENCODERS)
+        self._one_of("deinterlace", DEINTERLACE)
         for name in ("strength", "neural", "neural_color", "sharpen", "grain", "deflicker", "scene_cut"):
             self._between(name, 0, 1)
         for name in ("clarity", "contrast", "vibrance", "warmth"):

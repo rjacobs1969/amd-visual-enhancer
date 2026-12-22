@@ -10,7 +10,18 @@ from pathlib import Path
 
 from . import __version__
 from .errors import EnhancerError
-from .settings import CODECS, ENCODERS, MODELS, PRESETS, TARGETS, Settings, load_preset, preset_names, save_preset
+from .settings import (
+    CODECS,
+    DEINTERLACE,
+    ENCODERS,
+    MODELS,
+    PRESETS,
+    TARGETS,
+    Settings,
+    load_preset,
+    preset_names,
+    save_preset,
+)
 
 HELP = {
     "model": "neural model",
@@ -31,6 +42,7 @@ HELP = {
     "grain": "0-1, film grain",
     "deband": "smooth out colour banding",
     "lut": ".cube file",
+    "deinterlace": "for interlaced video: auto = smooth 50/60 fps, single = 25/30 fps (filmed cine film), off",
     "fps": "output frame rate, e.g. 60 or 59.94",
     "multiplier": "multiply the frame rate 1-8 times",
     "scene_cut": "0-1, lower finds more cuts; 0 turns it off",
@@ -41,7 +53,7 @@ HELP = {
     "ten_bit": "10-bit video (not for h264)",
     "image_quality": "1-100 for jpg, webp and avif",
 }
-CHOICES = {"model": MODELS, "codec": CODECS, "encoder": ENCODERS}
+CHOICES = {"model": MODELS, "codec": CODECS, "encoder": ENCODERS, "deinterlace": DEINTERLACE}
 
 
 def _add_settings(parser: argparse.ArgumentParser) -> None:

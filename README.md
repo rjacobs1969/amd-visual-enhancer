@@ -30,7 +30,14 @@ ave benchmark                                  # speed of each step on this GPU
 Presets: `natural`, `detail`, `neural-look`, `cinematic`, `old-video`, `anime`, `dlss5` (upscaling plus neural
 rendering), `dlss5-only` and `resize-only`. Save your own with `--save-preset NAME` or in the app.
 
-The order of work is: noise filter, upscaling, neural rendering, frame interpolation, look, encoding. Sound, subtitles
+Interlaced video (MiniDV, DVD, broadcasts) becomes smooth 50 or 60 fps video. Use `--deinterlace single` for 25 or 30
+fps, which suits cine film that was filmed from a screen and takes half the time. For old tapes:
+
+```sh
+ave enhance tape.dv -p old-video --target 1080p
+```
+
+The order of work is: deinterlacing, noise filter, upscaling, neural rendering, frame interpolation, look, encoding. Sound, subtitles
 and chapters are copied; sound is converted only when the output format cannot hold it. HDR input becomes SDR.
 
 ## Examples

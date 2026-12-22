@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import shutil
@@ -19,9 +20,26 @@ from .settings import Settings
 from .shaders import build
 
 IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".tif", ".tiff", ".bmp"}
-VIDEO_TYPES = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".mts", ".m2ts", ".wmv", ".flv", ".mpg", ".mpeg"}
+VIDEO_TYPES = {
+    ".mp4",
+    ".mkv",
+    ".mov",
+    ".webm",
+    ".avi",
+    ".m4v",
+    ".ts",
+    ".mts",
+    ".m2ts",
+    ".wmv",
+    ".flv",
+    ".mpg",
+    ".mpeg",
+    ".dv",
+    ".vob",
+}
 VIDEO_OUTPUTS = {".mp4", ".mkv", ".mov"}
 MP4_AUDIO = {"aac", "ac3", "eac3", "mp3", "opus", "flac", "alac"}
+DISC_AUDIO = {"pcm_dvd", "pcm_bluray"}  # only discs can hold these
 TEXT_SUBTITLES = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
 HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
 MAX_TEXTURE = 16384
@@ -47,6 +65,15 @@ class VideoInfo:
     interlaced: bool
     audio: tuple[str, ...]
     subtitles: tuple[str, ...]
+    deinterlace: str = ""  # bwdif mode, chosen by for_settings()
+
+    def for_settings(self, settings: Settings) -> VideoInfo:
+        """The clip as it will be processed: an interlaced one can give a full frame for each of its fields."""
+        if not self.interlaced or settings.deinterlace == "off":
+            return self
+        if settings.deinterlace == "single":
+            return dataclasses.replace(self, deinterlace="send_frame")
+        return dataclasses.replace(self, deinterlace="send_field", fps=self.fps * 2)
 
 
 def probe(path: Path) -> VideoInfo:
@@ -54,7 +81,22 @@ def probe(path: Path) -> VideoInfo:
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode:
         raise EnhancerError(f"Cannot read {path.name}: {result.stderr.strip()[-300:]}")
-    return parse_probe(path, json.loads(result.stdout))
+    data = json.loads(result.stdout)
+    if any(
+        s["codec_type"] == "video" and s.get("field_order", "unknown") == "unknown" for s in data.get("streams", [])
+    ):
+        # DV and some others only say in the frames themselves that they are interlaced.
+        command = [tool("ffprobe"), "-v", "error", "-of", "json", "-select_streams", "V:0", "-read_intervals", "%+#5",
+                   "-show_entries", "frame=interlaced_frame", str(path)]  # fmt: skip
+        frames = subprocess.run(command, capture_output=True, text=True)
+        if frames.returncode == 0:
+            data["frames"] = json.loads(frames.stdout).get("frames", [])
+    return parse_probe(path, data)
+
+
+def _rate(text: str) -> Fraction:
+    a, _, b = text.partition("/")
+    return Fraction(int(a), int(b or 1)) if int(b or 1) else Fraction(0)
 
 
 def parse_probe(path: Path, data: dict) -> VideoInfo:
@@ -70,12 +112,9 @@ def parse_probe(path: Path, data: dict) -> VideoInfo:
     rotation = next((int(d["rotation"]) for d in v.get("side_data_list", []) if "rotation" in d), 0)
     if rotation % 180:
         width, height = height, width
-    fps = Fraction(0)
-    for key in ("avg_frame_rate", "r_frame_rate"):
-        a, _, b = v.get(key, "0/0").partition("/")
-        if int(a) and int(b or 1):
-            fps = Fraction(int(a), int(b or 1))
-            break
+    average, base = (_rate(v.get(key, "0/0")) for key in ("avg_frame_rate", "r_frame_rate"))
+    # The average cannot be above the base rate; for DV files ffprobe reports thousands of frames per second.
+    fps = base if base and not 0 < average <= base else average
     if not 0 < fps <= 1000:
         raise EnhancerError(f"{path.name} has no usable frame rate")
     fps = fps.limit_denominator(1001)
@@ -89,7 +128,8 @@ def parse_probe(path: Path, data: dict) -> VideoInfo:
         bits=10 if any(x in pix_fmt for x in ("10", "12", "14", "16")) and "nv12" not in pix_fmt else 8,
         matrix=matrix,
         hdr=v.get("color_transfer") in HDR_TRANSFERS,
-        interlaced=v.get("field_order", "progressive") not in ("progressive", "unknown"),
+        interlaced=v.get("field_order", "progressive") not in ("progressive", "unknown")
+        or any(f.get("interlaced_frame") for f in data.get("frames", [])),
         audio=tuple(s.get("codec_name", "") for s in streams if s["codec_type"] == "audio"),
         subtitles=tuple(s.get("codec_name", "") for s in streams if s["codec_type"] == "subtitle"),
     )  # fmt: skip
@@ -121,8 +161,8 @@ class Decoder:
     def __init__(self, info: VideoInfo, gpu: Gpu, denoise: float = 0.0, start: float = 0.0, length: float = 0.0):
         self.info = info
         filters = []
-        if info.interlaced:
-            filters.append("bwdif=mode=send_frame:deint=interlaced")
+        if info.deinterlace:
+            filters.append(f"bwdif=mode={info.deinterlace}:deint=interlaced")
         filters.append(f"fps={info.fps}:start_time=0")
         if info.hdr:
             filters.append("libplacebo=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
@@ -343,6 +383,9 @@ class Writer:
             for i, codec in enumerate(info.subtitles):
                 if codec == "mov_text":
                     arguments += [f"-c:s:{i}", "srt"]
+            for i, codec in enumerate(info.audio):
+                if codec in DISC_AUDIO:
+                    arguments += [f"-c:a:{i}", "flac"]
             return arguments
         for i, codec in enumerate(info.audio):
             arguments += [f"-c:a:{i}", "copy"] if codec in MP4_AUDIO else [f"-c:a:{i}", "aac", f"-b:a:{i}", "256k"]
@@ -391,9 +434,9 @@ def _stop(process: subprocess.Popen) -> None:
     process.wait()
 
 
-def extract_frame(path: Path, seconds: float, gpu: Gpu) -> np.ndarray:
+def extract_frame(path: Path, seconds: float, settings: Settings, gpu: Gpu) -> np.ndarray:
     """One frame, converted exactly as it would be for processing."""
-    info = probe(path)
+    info = probe(path).for_settings(settings)
     decoder = Decoder(info, gpu, start=max(0.0, min(seconds, info.duration - 2 / float(info.fps))), length=1.0)
     try:
         for frame in decoder:
