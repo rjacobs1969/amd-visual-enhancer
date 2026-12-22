@@ -6,14 +6,14 @@ from fractions import Fraction
 import numpy as np
 import pytest
 
-from amd_visual_enhancer import nr_weights
+from amd_visual_enhancer import film, nr_weights
 from amd_visual_enhancer.engine import tile_spans
 from amd_visual_enhancer.errors import EnhancerError
 from amd_visual_enhancer.gpu import Gpu, choose_gpu
 from amd_visual_enhancer.graph import Graph
 from amd_visual_enhancer.models import FILES, UPSCALERS
 from amd_visual_enhancer.neural_render import CHECKS, noise
-from amd_visual_enhancer.pipeline import CutDetector, _nice_rate, interpolate
+from amd_visual_enhancer.pipeline import CutDetector, _nice_rate, interpolate, place
 from amd_visual_enhancer.settings import Settings
 from amd_visual_enhancer.vulkan_compute import MatrixShape
 
@@ -130,3 +130,35 @@ def test_a_wrong_dll_gives_a_clear_error(tmp_path, content):
     path.write_bytes(content)
     with pytest.raises(EnhancerError, match="Cannot read"):
         nr_weights.load(path)
+
+
+def placed(pictures, step=1, blend=None, cuts=(), end=12):
+    """pictures: (start, middle) of each; gives the picture number (or a mix of two) for every output frame."""
+    times = iter([*pictures, end])
+    numbers = (float(i) for i in range(len(pictures)))
+    return list(place(numbers, lambda: next(times), Fraction(step), blend, set(cuts).__contains__))
+
+
+def test_film_pictures_keep_their_times():
+    pictures = [(0, 1.0), (3, 4.0), (6, 7.5), (10, 10.5)]
+    assert placed(pictures) == [0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 3, 3]
+    assert placed(pictures, step=2) == [0, 0, 1, 2, 2, 3]
+    assert len(placed(pictures, step=Fraction(5, 6))) == 15  # 50 fields per second -> 60 frames per second
+    assert placed([]) == []
+    mixed = placed(pictures, blend=lambda a, b, t: a + (b - a) * t)
+    assert mixed[:5] == pytest.approx([0, 0, 1 / 3, 2 / 3, 1]) and len(mixed) == 12
+    assert np.all(np.diff(mixed) >= 0) and max(np.diff(mixed)) < 0.36
+    # Nothing is mixed across a cut.
+    assert placed(pictures, blend=lambda a, b, t: a + (b - a) * t, cuts=[2])[4:7] == [1, 1, 2]
+
+
+def test_film_rhythm_is_found():
+    rng = np.random.default_rng(0)
+    starts, at = [], 0
+    while at < 400:
+        starts.append(at)
+        at += int(rng.choice([2, 3, 3, 4]))
+    changes = rng.uniform(0.01, 0.02, at)
+    changes[starts] = rng.uniform(0.04, 0.2, len(starts))
+    assert film.starts(changes) == starts
+    assert film.starts(np.array([1.0])) == [0]

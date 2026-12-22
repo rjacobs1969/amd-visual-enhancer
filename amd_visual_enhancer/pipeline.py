@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import io
 import os
 import queue
@@ -82,6 +83,28 @@ def interpolate(frames: Iterable[np.ndarray], step: Fraction, blend, is_cut) -> 
                 position += step
         before, index = frame, index + 1
     while before is not None and position < index:
+        yield before
+        position += step
+
+
+def place(frames: Iterable[np.ndarray], times, step: Fraction, blend, is_cut) -> Iterator[np.ndarray]:
+    """Film pictures at their own times -> a constant frame rate. `step` is fields per output frame.
+
+    `times()` gives the (start, middle) of each picture, and the number of fields after the last one. Without `blend`
+    every picture stays until the next one starts, as in the recording.
+    """
+    before, position, index, since = None, Fraction(0), 0, 0.0
+    for frame in frames:
+        start, middle = times()
+        if before is not None:
+            hold = blend is None or is_cut(index)
+            while position < (start if hold else middle):
+                t = 0.0 if hold else (float(position) - since) / (middle - since)
+                yield before if t < 0.02 else frame if t > 0.98 else blend(before, frame, t)
+                position += step
+        before, since, index = frame, middle, index + 1
+    end = times() if before is not None else 0
+    while position < end:
         yield before
         position += step
 
@@ -250,12 +273,13 @@ class Enhancer:
         allowed = {".mkv"} if settings.codec == "ffv1" else media.VIDEO_OUTPUTS
         _check_paths(source, output, allowed, settings)
         info = media.probe(source).for_settings(settings)
+        film = info.deinterlace == "film"
         out_fps = info.fps * settings.multiplier
         if settings.fps:
             out_fps = _nice_rate(settings.fps)
         scale = settings.network_scale(info.width, info.height) if settings.model != "none" else 1
         upscaler = self.upscaler(settings, scale) if settings.model != "none" else None
-        blend = self.interpolator() if out_fps != info.fps else None
+        blend = self.interpolator() if out_fps != info.fps or (film and settings.fps) else None
         seconds = max(0.0, (info.duration or 0) - start)
         if length:
             seconds = min(seconds, length) if info.duration else length
@@ -277,7 +301,10 @@ class Enhancer:
             decoder = media.Decoder(info, self.gpu, settings.filter_denoise, start, length, settings.projector_flicker)
             reader, sink = _Reader(decoder), _Sink(writer.write)
             stream = enlarged(reader)
-            if blend:
+            if film:
+                times = functools.partial(decoder.times.get, timeout=60)
+                stream = place(stream, times, info.fps / out_fps, blend, cuts.cuts.__contains__)
+            elif blend:
                 stream = interpolate(stream, info.fps / out_fps, blend, cuts.cuts.__contains__)
             try:
                 for frame in stream:

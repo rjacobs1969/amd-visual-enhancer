@@ -85,6 +85,7 @@ class Layout:
     """Where the planes and fields are in a raw limited-range YUV frame of 8 or 10 bits; corrected ones have 10."""
 
     def __init__(self, width: int, height: int, pix_fmt: str, interlaced: bool):
+        self._made_of = width, height, pix_fmt, interlaced
         self.bits = 10 if pix_fmt.endswith("10le") else 8
         rows, columns = SUBSAMPLING[pix_fmt.removesuffix("10le")]
         small = (-(-height // rows), -(-width // columns))
@@ -92,6 +93,11 @@ class Layout:
         self.lines = [slice(0, None, 2), slice(1, None, 2)] if interlaced else [slice(None)]
         self.dtype = "<u2" if self.bits > 8 else "u1"
         self.bytes = sum(h * w for h, w in self.shapes) * (self.bits + 7 >> 3)
+
+    def corrected(self) -> Layout:
+        """The layout of what correct() returns."""
+        width, height, pix_fmt, interlaced = self._made_of
+        return Layout(width, height, pix_fmt.removesuffix("10le") + "10le", interlaced)
 
     def planes(self, frame) -> list[np.ndarray]:
         flat, planes, at = np.frombuffer(frame, self.dtype), [], 0

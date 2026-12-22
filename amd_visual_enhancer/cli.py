@@ -42,7 +42,8 @@ HELP = {
     "grain": "0-1, film grain",
     "deband": "smooth out colour banding",
     "lut": ".cube file",
-    "deinterlace": "for interlaced video: auto = smooth 50/60 fps, single = 25/30 fps (filmed cine film), off",
+    "deinterlace": "for interlaced video: auto = smooth 50/60 fps, single = 25/30 fps, "
+    "film = rebuild the pictures of recorded cine film, off",
     "fps": "output frame rate, e.g. 60 or 59.94",
     "multiplier": "multiply the frame rate 1-8 times",
     "scene_cut": "0-1, lower finds more cuts; 0 turns it off",

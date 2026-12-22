@@ -30,16 +30,20 @@ ave benchmark                                  # speed of each step on this GPU
 Presets: `natural`, `detail`, `neural-look`, `cinematic`, `old-video`, `cine-film`, `anime`, `dlss5` (upscaling plus neural
 rendering), `dlss5-only` and `resize-only`. Save your own with `--save-preset NAME` or in the app.
 
-Interlaced video (MiniDV, DVD, broadcasts) becomes smooth 50 or 60 fps video. Use `--deinterlace single` for 25 or 30
-fps, which suits cine film that was filmed from a screen and takes half the time. For old tapes:
+Interlaced video (MiniDV, DVD, broadcasts) becomes smooth 50 or 60 fps video; `--deinterlace single` gives 25 or 30 fps
+in half the time. For old tapes:
 
 ```sh
 ave enhance tape.dv -p old-video --target 1080p
 ave enhance film.dv -p cine-film --target 1080p     # 8 mm film recorded from a projection screen
 ```
 
-`cine-film` also evens out the pulsing light of the projector (`--projector-flicker`), without mixing the brightness of
-two scenes. Tapes that were re-encoded are often marked as progressive although they are interlaced; that is recognised
+`cine-film` finds the real film pictures in the recording, rebuilds each from its two cleanest half pictures and enhances
+it once (`--deinterlace film`). It also evens out the pulsing light of the projector (`--projector-flicker`). The pictures
+keep their own times, so a projector that changes speed stays in step with the sound. Add `--fps 50` for smooth motion,
+interpolated between the real pictures.
+
+Tapes that were re-encoded are often marked as progressive although they are interlaced; that is recognised
 from the picture.
 
 The order of work is: projector flicker, deinterlacing, noise filter, upscaling, neural rendering, frame interpolation, look, encoding. Sound, subtitles
@@ -48,6 +52,10 @@ and chapters are copied; sound is converted only when the output format cannot h
 ## Examples
 
 ![DLSS 5 neural rendering on a 3D character](amd_visual_enhancer/Example/compare-dlss5.jpg)
+
+[![8 mm film, recording and result](amd_visual_enhancer/Example/film-before-after.jpg)](amd_visual_enhancer/Example/film-before-after.mp4)
+
+An 8 mm film recorded from a projection screen, before and after `cine-film` (click for the video).
 
 More comparisons, with the commands that made them, are in
 [amd_visual_enhancer/Example](amd_visual_enhancer/Example/README.md).
@@ -86,6 +94,6 @@ in plain NumPy, which the Vulkan version is compared with.
 
 ## License
 
-The code is under the [MIT license](LICENSE). The example pictures are not: see their
+The code is under the [MIT license](LICENSE). The example pictures and video are not: see their
 [credit](amd_visual_enhancer/Example/README.md#picture-credit). [THIRD-PARTY.md](THIRD-PARTY.md) lists the projects this
 builds on.
