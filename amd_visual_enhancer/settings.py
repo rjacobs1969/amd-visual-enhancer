@@ -44,6 +44,7 @@ class Settings:
     lut: str = ""
     # video
     deinterlace: str = "auto"  # auto = 50/60 frames per second from interlaced clips, single = 25/30
+    projector_flicker: float = 0.0  # evens out pulsing brightness of film recorded from a screen
     fps: float = 0.0  # 0 = keep
     multiplier: int = 1
     scene_cut: float = 0.10
@@ -67,7 +68,16 @@ class Settings:
         self._one_of("codec", CODECS)
         self._one_of("encoder", ENCODERS)
         self._one_of("deinterlace", DEINTERLACE)
-        for name in ("strength", "neural", "neural_color", "sharpen", "grain", "deflicker", "scene_cut"):
+        for name in (
+            "strength",
+            "neural",
+            "neural_color",
+            "sharpen",
+            "grain",
+            "deflicker",
+            "projector_flicker",
+            "scene_cut",
+        ):
             self._between(name, 0, 1)
         for name in ("clarity", "contrast", "vibrance", "warmth"):
             self._between(name, -1, 1)
@@ -145,6 +155,8 @@ PRESETS: dict[str, dict] = {
     "cinematic": dict(strength=0.8, denoise=0.5, sharpen=0.1, clarity=0.2, contrast=0.25, vibrance=-0.1, warmth=0.15,
                       grain=0.25, deband=True),
     "old-video": dict(strength=0.9, denoise=0.9, sharpen=0.2, clarity=0.15, deband=True, deflicker=0.6),
+    "cine-film": dict(strength=0.9, denoise=0.9, sharpen=0.2, clarity=0.15, deband=True, deflicker=0.6,
+                      projector_flicker=1.0, deinterlace="single"),
     "anime": dict(model="anime", strength=1.0, sharpen=0.1, deband=True),
     "dlss5": dict(neural=1.0, strength=0.8, denoise=0.4),
     "dlss5-only": dict(neural=1.0, model="none", scale=1),

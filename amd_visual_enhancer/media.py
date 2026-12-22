@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import json
+import re
 import shutil
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 
+from . import flicker
 from .errors import EnhancerError
 from .gpu import Gpu, ffmpeg_env, render_node
 from .settings import Settings
@@ -65,10 +70,16 @@ class VideoInfo:
     interlaced: bool
     audio: tuple[str, ...]
     subtitles: tuple[str, ...]
+    pix_fmt: str = ""
+    coded: tuple[int, int] = (0, 0)  # as stored, after rotation
+    order: str = ""  # of an interlaced clip: tff or bff, whichever field comes first
+    marked: bool = True  # False: the file claims to be progressive
     deinterlace: str = ""  # bwdif mode, chosen by for_settings()
 
     def for_settings(self, settings: Settings) -> VideoInfo:
         """The clip as it will be processed: an interlaced one can give a full frame for each of its fields."""
+        if not self.interlaced and settings.deinterlace != "off" and (order := hidden_fields(self)):
+            self = dataclasses.replace(self, interlaced=True, order=order, marked=False)
         if not self.interlaced or settings.deinterlace == "off":
             return self
         if settings.deinterlace == "single":
@@ -82,16 +93,43 @@ def probe(path: Path) -> VideoInfo:
     if result.returncode:
         raise EnhancerError(f"Cannot read {path.name}: {result.stderr.strip()[-300:]}")
     data = json.loads(result.stdout)
-    if any(
-        s["codec_type"] == "video" and s.get("field_order", "unknown") == "unknown" for s in data.get("streams", [])
-    ):
+    if any(s["codec_type"] == "video" and s.get("field_order") != "progressive" for s in data.get("streams", [])):
         # DV and some others only say in the frames themselves that they are interlaced.
         command = [tool("ffprobe"), "-v", "error", "-of", "json", "-select_streams", "V:0", "-read_intervals", "%+#5",
-                   "-show_entries", "frame=interlaced_frame", str(path)]  # fmt: skip
+                   "-show_entries", "frame=interlaced_frame,top_field_first", str(path)]  # fmt: skip
         frames = subprocess.run(command, capture_output=True, text=True)
         if frames.returncode == 0:
             data["frames"] = json.loads(frames.stdout).get("frames", [])
     return parse_probe(path, data)
+
+
+def hidden_fields(info: VideoInfo) -> str:
+    """tff or bff if the clip is interlaced although it is not marked so, as many re-encoded tapes are."""
+    if info.coded[1] not in (480, 486, 576, 1080) or info.fps > 30 or info.hdr:
+        return ""
+    return _hidden_fields(info.path, info.path.stat().st_mtime_ns, info.duration)
+
+
+@functools.lru_cache(maxsize=64)
+def _hidden_fields(path: Path, _changed: int, duration: float) -> str:
+    def look(at: float) -> dict[str, int]:
+        command = [tool("ffmpeg"), "-hide_banner", "-nostdin", "-ss", f"{at:.3f}", "-t", "2", "-i", str(path),
+                   "-map", "0:V:0", "-vf", "idet", "-f", "null", "-"]  # fmt: skip
+        text = subprocess.run(command, capture_output=True, text=True, errors="replace").stderr
+        found = re.findall(r"Multi frame detection: *TFF: *(\d+) *BFF: *(\d+) *Progressive: *(\d+)", text)
+        return dict(zip(("tff", "bff", "progressive"), map(int, found[-1]))) if found else {}
+
+    with ThreadPoolExecutor(4) as pool:
+        looks = list(pool.map(look, [duration * part for part in (0.08, 0.2, 0.32, 0.44, 0.56, 0.68, 0.8, 0.92)]))
+    return field_order(*(sum(one.get(name, 0) for one in looks) for name in ("tff", "bff", "progressive")))
+
+
+def field_order(tff: int, bff: int, progressive: int) -> str:
+    """Judges idet's frame counts. Frames where film pictures blend get the wrong order, but still count as interlaced."""
+    # Still pictures say nothing, so a second of clear evidence is needed.
+    if tff + bff < 25 or tff + bff < 4 * progressive:
+        return ""
+    return "tff" if tff >= bff else "bff"
 
 
 def _rate(text: str) -> Fraction:
@@ -110,8 +148,9 @@ def parse_probe(path: Path, data: dict) -> VideoInfo:
     if num.isdigit() and den.isdigit() and int(num) and int(den) and num != den:
         width = max(1, round(width * int(num) / int(den)))
     rotation = next((int(d["rotation"]) for d in v.get("side_data_list", []) if "rotation" in d), 0)
+    coded = (v["width"], v["height"])
     if rotation % 180:
-        width, height = height, width
+        width, height, coded = height, width, coded[::-1]
     average, base = (_rate(v.get(key, "0/0")) for key in ("avg_frame_rate", "r_frame_rate"))
     # The average cannot be above the base rate; for DV files ffprobe reports thousands of frames per second.
     fps = base if base and not 0 < average <= base else average
@@ -122,6 +161,11 @@ def parse_probe(path: Path, data: dict) -> VideoInfo:
     if matrix in ("unknown", "reserved", "gbr"):
         matrix = "bt709" if v["height"] >= 720 else "smpte170m"
     pix_fmt = v.get("pix_fmt", "")
+    frames = data.get("frames", [])
+    if any(f.get("interlaced_frame") for f in frames):
+        order = "tff" if any(f.get("top_field_first") for f in frames) else "bff"
+    else:
+        order = "bff" if v.get("field_order") in ("bb", "tb") else "tff"
     return VideoInfo(
         path, width, height, fps,
         duration=float(v.get("duration") or data.get("format", {}).get("duration") or 0),
@@ -129,7 +173,8 @@ def parse_probe(path: Path, data: dict) -> VideoInfo:
         matrix=matrix,
         hdr=v.get("color_transfer") in HDR_TRANSFERS,
         interlaced=v.get("field_order", "progressive") not in ("progressive", "unknown")
-        or any(f.get("interlaced_frame") for f in data.get("frames", [])),
+        or any(f.get("interlaced_frame") for f in frames),
+        pix_fmt=pix_fmt, coded=coded, order=order,
         audio=tuple(s.get("codec_name", "") for s in streams if s["codec_type"] == "audio"),
         subtitles=tuple(s.get("codec_name", "") for s in streams if s["codec_type"] == "subtitle"),
     )  # fmt: skip
@@ -158,10 +203,16 @@ def raw_format(bits: int) -> str:
 class Decoder:
     """Iterates over a clip's frames at a constant frame rate, lined up with time zero of the audio."""
 
-    def __init__(self, info: VideoInfo, gpu: Gpu, denoise: float = 0.0, start: float = 0.0, length: float = 0.0):
+    def __init__(self, info: VideoInfo, gpu: Gpu, denoise: float = 0.0, start: float = 0.0, length: float = 0.0,
+                 even: float = 0.0):  # fmt: skip
         self.info = info
+        self._first = self._pump = None
+        if even and info.hdr:
+            raise EnhancerError("The projector flicker correction does not support HDR clips.")
         filters = []
-        if info.deinterlace:
+        if info.deinterlace and (even or not info.marked):
+            filters.append(f"setfield={info.order},bwdif=mode={info.deinterlace}:deint=all")
+        elif info.deinterlace:
             filters.append(f"bwdif=mode={info.deinterlace}:deint=interlaced")
         filters.append(f"fps={info.fps}:start_time=0")
         if info.hdr:
@@ -173,25 +224,69 @@ class Decoder:
         filters.append(f"scale={info.width}:{info.height}:flags=lanczos+accurate_rnd+full_chroma_int"
                        f":in_color_matrix={SWS_MATRIX.get(matrix, 'bt709')}")  # fmt: skip
         filters.append(f"format={raw_format(info.bits)}")
-        command = [tool("ffmpeg"), "-v", "error", "-nostdin"]
+        base = [tool("ffmpeg"), "-v", "error", "-nostdin"]
+        clip = []
         if start:
-            command += ["-ss", f"{start:.3f}"]
+            clip += ["-ss", f"{start:.3f}"]
         if length:
-            command += ["-t", f"{length:.3f}"]
-        command += ["-i", str(info.path), "-map", "0:V:0", "-vf", ",".join(filters), "-f", "rawvideo", "pipe:1"]
+            clip += ["-t", f"{length:.3f}"]
+        clip += ["-i", str(info.path), "-map", "0:V:0"]
+        raw = ["-f", "rawvideo", "pipe:1"]
         self._errors = tempfile.TemporaryFile()
-        self._process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=self._errors, env=ffmpeg_env(gpu))
+        source = None
+        if even:
+            # One ffmpeg reads the clip, the correction happens here, and a second one does all the rest.
+            rate = info.fps / 2 if info.deinterlace == "send_field" else info.fps
+            depth = "10le" if info.bits > 8 else ""
+            sampling = next((s for s in flicker.SUBSAMPLING if info.pix_fmt.replace("yuvj", "yuv").startswith(s)),
+                            "yuv422p")  # fmt: skip
+            layout = flicker.Layout(*info.coded, sampling + depth, info.interlaced)
+            reading = [f"fps={rate}:start_time=0", "scale=out_range=tv", f"format={sampling + depth}"]
+            self._first = subprocess.Popen([*base, *clip, "-vf", ",".join(reading), *raw], stdout=subprocess.PIPE,
+                                           stderr=self._errors, env=ffmpeg_env(gpu))  # fmt: skip
+            clip = ["-f", "rawvideo", "-pix_fmt", f"{sampling}10le", "-s", "{}x{}".format(*info.coded),
+                    "-r", str(rate), "-color_range", "tv", "-i", "pipe:0"]  # fmt: skip
+            source = subprocess.PIPE
+            base.remove("-nostdin")
+        self._process = subprocess.Popen([*base, *clip, "-vf", ",".join(filters), *raw], stdin=source,
+                                         stdout=subprocess.PIPE, stderr=self._errors, env=ffmpeg_env(gpu))  # fmt: skip
+        if even:
+            self._problem = None
+            self._pump = threading.Thread(target=self._correct, args=(layout, float(rate), even), daemon=True)
+            self._pump.start()
+
+    def _correct(self, layout: flicker.Layout, rate: float, strength: float) -> None:
+        def frames():
+            while len(data := self._first.stdout.read(layout.bytes)) == layout.bytes:
+                yield data
+
+        try:
+            for frame in flicker.even_out(frames(), layout, self.info.order, rate, strength):
+                self._process.stdin.write(frame)
+        except Exception as error:  # noqa: BLE001 - reported by __iter__
+            self._problem = error
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                self._process.stdin.close()
 
     def __iter__(self):
         w, h, bits = self.info.width, self.info.height, self.info.bits
         size = 3 * w * h * (2 if bits > 8 else 1)
         while len(data := self._process.stdout.read(size)) == size:
             yield from_planes(data, w, h, bits)
-        if self._process.wait():
-            raise EnhancerError(f"Decoding stopped early: {_tail(self._errors)}")
+        failed = self._process.wait()
+        if self._pump:
+            self._pump.join()
+            failed = failed or self._first.wait() or self._problem
+        if failed:
+            raise EnhancerError(f"Decoding stopped early: {_tail(self._errors) or failed}")
 
     def close(self) -> None:
+        if self._first:
+            _stop(self._first)
         _stop(self._process)
+        if self._pump:
+            self._pump.join(10)
 
 
 SWS_MATRIX = {"bt709": "bt709", "smpte170m": "smpte170m", "bt470bg": "bt470bg", "fcc": "fcc", "smpte240m": "smpte240m",
@@ -437,7 +532,13 @@ def _stop(process: subprocess.Popen) -> None:
 def extract_frame(path: Path, seconds: float, settings: Settings, gpu: Gpu) -> np.ndarray:
     """One frame, converted exactly as it would be for processing."""
     info = probe(path).for_settings(settings)
-    decoder = Decoder(info, gpu, start=max(0.0, min(seconds, info.duration - 2 / float(info.fps))), length=1.0)
+    decoder = Decoder(
+        info,
+        gpu,
+        start=max(0.0, min(seconds, info.duration - 2 / float(info.fps))),
+        length=1.0,
+        even=settings.projector_flicker,
+    )
     try:
         for frame in decoder:
             return frame
